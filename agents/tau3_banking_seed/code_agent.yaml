@@ -1,0 +1,66 @@
+type: agent
+name: tau3_banking_agent
+system_prompt: ./systemprompt.md
+system_prompt_type: jinja
+tool_call_mode: openai
+# per user turn: tool calls the agent may make before it has to reply to the customer
+max_iterations: 100
+max_context_tokens: 230000
+
+llm_config:
+  model: ${env.LLM_MODEL}
+  base_url: ${env.LLM_BASE_URL}
+  api_key: ${env.LLM_API_KEY}
+  max_tokens: 16384
+  stream: true
+  api_type: openai_chat_completion
+
+tools:
+  - name: KB_search
+    yaml_path: ./tool_descriptions/KB_search.tool.yaml
+    binding: tools.native:KB_search
+  - name: transfer_to_human_agents
+    yaml_path: ./tool_descriptions/transfer_to_human_agents.tool.yaml
+    binding: tools.native:transfer_to_human_agents
+  - name: get_current_time
+    yaml_path: ./tool_descriptions/get_current_time.tool.yaml
+    binding: tools.native:get_current_time
+  - name: get_user_information_by_id
+    yaml_path: ./tool_descriptions/get_user_information_by_id.tool.yaml
+    binding: tools.native:get_user_information_by_id
+  - name: get_user_information_by_name
+    yaml_path: ./tool_descriptions/get_user_information_by_name.tool.yaml
+    binding: tools.native:get_user_information_by_name
+  - name: get_user_information_by_email
+    yaml_path: ./tool_descriptions/get_user_information_by_email.tool.yaml
+    binding: tools.native:get_user_information_by_email
+  - name: change_user_email
+    yaml_path: ./tool_descriptions/change_user_email.tool.yaml
+    binding: tools.native:change_user_email
+  - name: get_referrals_by_user
+    yaml_path: ./tool_descriptions/get_referrals_by_user.tool.yaml
+    binding: tools.native:get_referrals_by_user
+  - name: get_credit_card_transactions_by_user
+    yaml_path: ./tool_descriptions/get_credit_card_transactions_by_user.tool.yaml
+    binding: tools.native:get_credit_card_transactions_by_user
+  - name: get_credit_card_accounts_by_user
+    yaml_path: ./tool_descriptions/get_credit_card_accounts_by_user.tool.yaml
+    binding: tools.native:get_credit_card_accounts_by_user
+  - name: log_verification
+    yaml_path: ./tool_descriptions/log_verification.tool.yaml
+    binding: tools.native:log_verification
+  - name: give_discoverable_user_tool
+    yaml_path: ./tool_descriptions/give_discoverable_user_tool.tool.yaml
+    binding: tools.native:give_discoverable_user_tool
+  - name: unlock_discoverable_agent_tool
+    yaml_path: ./tool_descriptions/unlock_discoverable_agent_tool.tool.yaml
+    binding: tools.native:unlock_discoverable_agent_tool
+  - name: call_discoverable_agent_tool
+    yaml_path: ./tool_descriptions/call_discoverable_agent_tool.tool.yaml
+    binding: tools.native:call_discoverable_agent_tool
+  - name: list_discoverable_agent_tools
+    yaml_path: ./tool_descriptions/list_discoverable_agent_tools.tool.yaml
+    binding: tools.native:list_discoverable_agent_tools
+
+tracers:
+  - import: nexau.archs.tracer.adapters.in_memory:InMemoryTracer

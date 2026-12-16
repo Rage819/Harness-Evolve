@@ -1,0 +1,10 @@
+_base: "./he-tau3-bank-qwen38-haiku55.yaml"
+_name: "he-tau3-dloop-Q"
+_description: "D high-share real-loop test (docs/D_loop_highshare_prereg.md), arm Q: 6 label-questionable never-passed tasks + 10 common passing tasks; AHE, 3 iterations, k=2, Haiku 5.5 debugger/proposer/user sim, Qwen3.8-27B TP2 on orion."
+_tags: ["ahe", "tau3-banking", "D-loop", "arm-Q"]
+task_names: ["task_040", "task_053", "task_068", "task_070", "task_077", "task_088", "task_001", "task_004", "task_005", "task_006", "task_008", "task_017", "task_050", "task_076", "task_093", "task_095"]
+max_iterations: 3
+target_pass_rate: 1.0
+harbor:
+  k: 2
+  n_concurrent: 8

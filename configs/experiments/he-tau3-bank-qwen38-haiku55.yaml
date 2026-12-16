@@ -1,0 +1,52 @@
+_base: "./he-tb20-qwen38-27b-haiku55.yaml"
+_name: "he-tau3-bank-qwen38-haiku55"
+_description: "AHE on τ³-Banking (tau2-bench banking_knowledge, bm25 retrieval, tau2 c06b07d): executor Qwen3.8-27B BF16 served by vLLM on 2 x A100 (pbs/vllm_profiles.sh qwen38-27b-bf16-tp2), run host-side through scripts/tau3 (tau2 agent nexau_bridge); customer simulator, debugger and proposer Claude Haiku 5.5 with adaptive thinking at effort high. A NEW baseline line (2026-11-12), not comparable with any Terminal-Bench run."
+_tags: ["ahe", "tau3-banking", "qwen3.8-27b", "bf16", "vllm", "claude-haiku-5-5"]
+
+# The seed harness: tau2's own llm_agent as a NexAU workspace (its system prompt as native_instructions, the 15
+# banking agent tools forwarded to the tau2 environment). Built by scripts/tau3/make_seed.py.
+source_config_dir: "agents/tau3_banking_seed"
+agent_config_filename: "code_agent.yaml"
+
+# τ³ backend instead of Harbor/E2B (evolve_ahe._build_tau3_cmd): the job dir it writes has the Harbor layout.
+tau3:
+  enabled: true
+  retrieval_config: bm25            # NSCC: no user namespaces (no shell configs), no OpenAI/OpenRouter embeddings
+  seed: 300                         # tau2 base seed; trial i uses tau2's derived seed i (paired across versions)
+  max_steps: 200                    # tau2 default
+  action_timeout_sec: 1800          # one agent action (a tool call or a reply) must come within this
+  user_llm: "anthropic/claude-haiku-5-5"
+  user_llm_args: {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}  # no temperature
+
+# Placeholder until the split is pre-registered (docs/tau3_*_prereg.md): experiment configs set task_names.
+task_names: ["task_001", "task_002", "task_003"]
+
+harbor:
+  k: 2
+  n_concurrent: 3                   # KV ~272k at max-model-len 262144; with KB_search dedup sessions reach ~60-90k tokens
+
+# Executor: the bf16-tp2 profile's served name; the vLLM job exports LLM_* (base url and key) per job.
+llm:
+  model: "qwen3.8-27b"
+
+# Harness limits: tau2 prompts reach ~92k tokens; vLLM max_model_len is 131072 and a reply is at most 16384.
+code_agent_patch:
+  max_context_tokens: 230000
+  llm_config:
+    max_tokens: 16384
+
+evolve_agent_runtime_note: |
+  The harness you are editing is a customer-service agent for Rho-Bank on the τ³-Banking benchmark (tau2-bench
+  banking_knowledge). Each episode is a text conversation with a simulated customer. Every time the customer
+  speaks, the agent runs until it replies with plain text (no tool call); that reply is sent to the customer.
+  `{{ native_instructions }}` in systemprompt.md is the benchmark's own instructions and bank policy.
+  The executor model is Qwen3.8-27B (BF16), served locally through the chat completions API with thinking on.
+  The NexAU process, including every tool wrapper and middleware in the workspace, runs on the machine that
+  serves the model. The bank environment (database, knowledge base search, customer simulator, grader) is
+  outside the workspace and is reached only through `tau3_rpc.invoke(name, arguments)` in tools/native.py.
+  - Harness Python code must not use subprocess, os.system, os.environ, network libraries or file writes
+    outside the workspace: a check before every evaluation (scripts/he_hostexec_guard.py) refuses such a harness.
+  - The environment only knows its own 15 tool names and arguments; renaming a forwarded tool breaks it.
+    Internal tools (not forwarded) and middleware are fine.
+  - A trial passes when the final bank database state (and, for some tasks, the required actions) match the
+    gold outcome; what the agent says to the customer is not graded.

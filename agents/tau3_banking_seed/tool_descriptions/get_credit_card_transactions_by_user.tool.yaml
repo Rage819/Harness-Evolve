@@ -1,0 +1,13 @@
+type: tool
+name: get_credit_card_transactions_by_user
+description: Get all credit card transactions for a user.
+input_schema:
+  properties:
+    user_id:
+      description: The ID of the user to look up transactions for
+      title: User Id
+      type: string
+  required:
+  - user_id
+  title: parameters
+  type: object

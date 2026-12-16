@@ -1,0 +1,10 @@
+_base: "./he-tau3-bank-qwen38-haiku55.yaml"
+_name: "he-tau3-e2e-loop"
+_description: "End-to-end AHE loop on τ³-Banking (docs/e2e_loop_prereg_draft.md): the status-quo baseline, no causal components. Train = evolution split (30 tasks, experiments/tau3-split), k = 2, 3 evolution iterations (h0 -> h1 -> h2 -> h3); executor Qwen3.8-27B BF16 TP2; debugger, proposer and customer simulator Claude Haiku 5.5. Held-out = diagnostic split, h0 reused from E1v2-h0."
+_tags: ["ahe", "tau3-banking", "e2e-loop", "qwen3.8-27b", "claude-haiku-5-5"]
+task_names: ["task_001", "task_002", "task_004", "task_005", "task_006", "task_008", "task_017", "task_028", "task_029", "task_040", "task_041", "task_044", "task_048", "task_050", "task_053", "task_062", "task_066", "task_067", "task_068", "task_070", "task_076", "task_077", "task_081", "task_083", "task_088", "task_090", "task_093", "task_095", "task_101", "task_102"]
+max_iterations: 3
+target_pass_rate: 1.0
+harbor:
+  k: 2
+  n_concurrent: 4

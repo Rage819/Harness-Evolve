@@ -1,0 +1,13 @@
+type: tool
+name: get_user_information_by_name
+description: Get the information (date of birth, email, phone number, address) for a user by their name. Case Sensitive.
+input_schema:
+  properties:
+    customer_name:
+      description: The name of the user
+      title: Customer Name
+      type: string
+  required:
+  - customer_name
+  title: parameters
+  type: object

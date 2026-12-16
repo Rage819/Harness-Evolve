@@ -1,0 +1,18 @@
+{
+ "source": "/scratch/users/astar/cfar/yux/tangxj/Harness-Evolve/.claude/worktrees/gate-diagnosis/experiments/tb-feasibility/smoke_run/workspace",
+ "note": "= the SWE V2 h0 pilot workspace (experiments/swe-pilot/pilot_state.py WS_CONFIG), .git excluded",
+ "files": {
+  ".gitignore": "cfe509d09a20cde8cf97068f72d52cf2f38bb23c64cb66044b45237223432561",
+  "LongTermMEMORY.md": "de2e075e4cb47589fc9777eb33f0ac51202dcd326ee6e3b6a3cefd58073b8975",
+  "README.md": "40dd6486bc707754455318bc0fdf063c1f9e6ecb90d0274d7a0bae8a8aa0638b",
+  "ShortTermMEMORY.md": "7e9ea280f25aef65a01d94e76d4f28746b3ef1f89809bc8f7e8747fb64e8bf3c",
+  "code_agent.yaml": "6ca0d05657f0913cf26d0b9539a0e1cdd1e154c6102ddb970fcd4fbac2c6c491",
+  "nexau.json": "097293365e59e51afb7dd0d7984cde47b11f41c7702625557a728dfd83ef561e",
+  "start.py": "ecd53dd5f643fb8d103f826589123ae60f99751683f402bed3ff958e647ce954",
+  "systemprompt.md": "9f703d921df26ec265a18556917e2ff4abd372bb7111cca70fad16d82aa0de78",
+  "tool_descriptions/run_shell_command.tool.yaml": "6a7f3068c68a7dde8df778dec193668a3fb55ffa5bee6d8a44ab149d10d3988b",
+  "tools/__init__.py": "b04f620ba515c52a5020f26dd0d6c51a85118269e86f13fcf3eedb5e5345b458",
+  "tools/shell_tools/__init__.py": "827e9157ce67b77cb2ad64af1060a8cc2763c5398bf67bc377a4dc2a09645f8d",
+  "tools/shell_tools/run_shell_command.py": "94d7ab8b979c9bd48d5b033542f1e417ff8f4c66351ae0cb77e7947c5a1063d9"
+ }
+}

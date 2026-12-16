@@ -1,0 +1,23 @@
+llm_config:
+  api_key: ${env.LLM_API_KEY}
+  api_type: openai_chat_completion
+  base_url: ${env.LLM_BASE_URL}
+  model: ${env.LLM_MODEL}
+  seed: ${env.LLM_SEED}
+  stream: true
+max_context_tokens: 262144
+max_iterations: 60
+middlewares:
+- import: middleware.react_text_protocol:ReActTextProtocol
+name: appworld_agent
+retry_attempts: 8
+system_prompt: ./systemprompt.md
+system_prompt_type: jinja
+tool_call_mode: openai
+tools:
+- binding: tools.native:execute_code
+  name: execute_code
+  yaml_path: ./tool_descriptions/execute_code.tool.yaml
+tracers:
+- import: nexau.archs.tracer.adapters.in_memory:InMemoryTracer
+type: agent

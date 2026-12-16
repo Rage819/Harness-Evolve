@@ -1,0 +1,361 @@
+#!/bin/bash
+# τ³-Banking (tau2-bench banking_knowledge) with the executor served by vLLM on this GPU node.
+# Agent = the vLLM model (litellm openai/ provider at 127.0.0.1); user simulator = Claude Haiku 5.5
+# (adaptive thinking, effort high; no temperature: Anthropic only allows 1 with thinking on).
+# Pass variables with qsub -v (qsub -v splits on commas, so separate task ids with colons):
+#   PROFILE=<pbs/vllm_profiles.sh profile; default qwen38-27b-bf16-tp2>
+#   TASKS=<task ids, colon separated; default task_001:task_002:task_003>   NUM_TASKS=<n> instead of TASKS
+#   TRIALS=<n, default 1>   CONC=<simulations in flight, default 2 (two 230K-token sessions fit the 339K-token KV cache)>   RETRIEVAL=<default bm25>
+#   NAME=<run name under benchmarks/tau3-runs/, default smoke-<jobid>>   SMOKE=1: stop after the vLLM smoke
+#   MAXLEN / GPU_UTIL / READY_MIN as in vllm_eval.pbs.
+#   MODE=native (default): tau2's own llm_agent. MODE=adapter: the AHE harness WS (default agents/tau3_banking_seed)
+#   through scripts/tau3/run_eval.py; output is a Harbor-shaped job dir under benchmarks/tau3-runs/NAME/.
+# NSCC has user namespaces off, so the shell-based retrieval configs (alltools, terminal_use*) cannot run;
+# the embedding configs need OpenAI/OpenRouter, which NSCC blocks. Use bm25, grep_only, full_kb, ...
+# Cost: about 64 SU per A100-hour, so 2 GPUs = about 128 SU per hour of run time.
+#PBS -N tau3_vllm
+#PBS -P personal
+#PBS -q normal
+#PBS -l select=1:ngpus=2
+#PBS -l walltime=01:30:00
+#PBS -j oe
+#PBS -o /scratch/users/astar/cfar/yux/tangxj/Harness-Evolve/pbs/logs/
+set -uo pipefail
+HE=/scratch/users/astar/cfar/yux/tangxj/Harness-Evolve
+TAU=/home/users/astar/cfar/yux/data/harness-evolve/benchmarks/tau2-bench
+RUNS=/home/users/astar/cfar/yux/data/harness-evolve/benchmarks/tau3-runs
+cd "$HE"
+VLLM_VENV=${VLLM_VENV:-/scratch/users/astar/cfar/yux/tangxj/envs/vllm-0.32.0-cu129}
+source pbs/vllm_profiles.sh
+set_profile "${PROFILE:-qwen38-27b-bf16-tp2}" || exit 1
+check_gpus "$TP" || exit 1
+[ -f "$MODEL_DIR/config.json" ] || { echo "no weights at $MODEL_DIR: not starting"; exit 1; }
+LOG=pbs/logs/tau3_${PBS_JOBID:-local}
+mkdir -p "$LOG" "$RUNS"
+# the user simulator calls Anthropic from this node: check before any GPU time is used
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 https://api.anthropic.com/v1/models)
+[ "$code" != "000" ] || { echo "Anthropic API not reachable from $(hostname): not starting"; exit 1; }
+echo "node: $(hostname)  start: $(date)  PROFILE=${PROFILE:-qwen38-27b-bf16-tp2} TASKS=${TASKS:-} NUM_TASKS=${NUM_TASKS:-} TRIALS=${TRIALS:-1} CONC=${CONC:-2} RETRIEVAL=${RETRIEVAL:-bm25}"
+nvidia-smi > "$LOG/nvidia-smi.txt" 2>&1; head -12 "$LOG/nvidia-smi.txt"
+
+export VLLM_USE_FLASHINFER_SAMPLER=0   # FlashInfer JIT needs ninja + nvcc, which the nodes lack
+export VLLM_API_KEY=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+export VLLM_PORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
+BASE=http://127.0.0.1:$VLLM_PORT/v1
+"$VLLM_VENV/bin/vllm" serve "$MODEL_DIR" --served-model-name "$SERVED" \
+  --host 127.0.0.1 --port "$VLLM_PORT" --api-key "$VLLM_API_KEY" \
+  --max-model-len "${MAXLEN:-$MAXLEN_DEFAULT}" --gpu-memory-utilization "${GPU_UTIL:-$GPU_UTIL_DEFAULT}" \
+  "${MODEL_ARGS[@]}" > "$LOG/vllm.log" 2>&1 &
+VLLM_PID=$!
+trap 'kill $VLLM_PID 2>/dev/null; wait $VLLM_PID 2>/dev/null; echo "vllm stopped: $(date)"' EXIT
+ours() {  # our process is alive and lists our served name (compute nodes are shared between jobs)
+  kill -0 $VLLM_PID 2>/dev/null || return 1
+  local m; m=$(curl -sf -H "Authorization: Bearer $VLLM_API_KEY" "$BASE/models") && [[ "$m" == *"\"$SERVED\""* ]]
+}
+READY_MIN=${READY_MIN:-$READY_MIN_DEFAULT}
+for i in $(seq 1 $((READY_MIN * 6))); do
+  ours && break
+  kill -0 $VLLM_PID 2>/dev/null || { echo "vllm exited during startup"; tail -40 "$LOG/vllm.log"; exit 1; }
+  sleep 10
+done
+ours || { echo "vllm not ready after $READY_MIN min"; tail -40 "$LOG/vllm.log"; exit 1; }
+echo "vllm ready: $(date)"
+grep -E "GPU KV cache size|Maximum concurrency|Model loading took|max_model_len" "$LOG/vllm.log" | tail -5 || true
+.venv/bin/python scripts/vllm_smoke.py --model "$SERVED" --checks "$CHECKS" --base "$BASE" \
+  --max-tokens "$SMOKE_MAX_TOKENS" > "$LOG/smoke.txt" 2>&1
+SMOKE_RC=$?
+echo "smoke exit=$SMOKE_RC"; cat "$LOG/smoke.txt"
+[ "$SMOKE_RC" = "0" ] || { echo "vLLM smoke failed: not starting tau2"; exit 1; }
+[ "${SMOKE:-0}" = "1" ] && exit 0
+
+if [ "${MODE:-native}" = "probe" ]; then  # offline write probe (docs/tau3_write_probe_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" .venv/bin/python scripts/tau3/write_probe.py sample --base "$BASE" --model "$SERVED" \
+    -n "${PROBE_N:-8}" --workers "${CONC:-4}" 2>&1 | tail -20
+  .venv/bin/python scripts/tau3/write_probe.py analyze 2>&1 | tail -40
+  echo "probe end: $(date)"; grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "probe2" ]; then  # evidence / resurfacing gates (docs/tau3_write_probe2_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/write_probe2.py sample --base "$BASE" --model "$SERVED" \
+    -n "${PROBE_N:-8}" --workers "${CONC:-6}" 2>&1 | grep -v -E '\| DEBUG ' | tail -20
+  .venv/bin/python scripts/tau3/write_probe2.py analyze 2>&1 | tail -60
+  echo "probe2 end: $(date)"; grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "probe3" ]; then  # oracle procedure gate (docs/tau3_write_probe3_oracle_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" .venv/bin/python scripts/tau3/write_probe3.py sample --base "$BASE" --model "$SERVED" \
+    -n "${PROBE_N:-8}" --workers "${CONC:-6}" 2>&1 | tail -10
+  .venv/bin/python scripts/tau3/write_probe3.py analyze 2>&1 | tail -60
+  echo "probe3 end: $(date)"; grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "cscore" ]; then  # A stage 1 offline scoring (docs/tau3_candidate_quality_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/candidate_score.py derive --base "$BASE" --model "$SERVED" --n-derive "${N_DERIVE:-0}" \
+    --workers "${CONC:-6}" 2>&1 | grep -v -E '\| DEBUG ' | tail -5
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/candidate_score.py sample --base "$BASE" --model "$SERVED" --shard "${SHARD:-0/1}" --tag "${TAG:-}" \
+    -n "${PROBE_N:-2}" --workers "${CONC:-6}" 2>&1 | grep -v -E '\| DEBUG ' | tail -5
+  "$TAU/.venv/bin/python" scripts/tau3/candidate_score.py analyze 2>&1 | grep -v -E '\| DEBUG ' | tail -80
+  echo "cscore end: $(date)"; grep -E "Prefix cache hit" "$LOG/vllm.log" | tail -1 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "probe4d" ]; then  # T3a: same-executor derived action gate (docs/tau3_T3a_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/write_probe4d.py derive --base "$BASE" --model "$SERVED" \
+    --workers "${CONC:-6}" 2>&1 | grep -v -E '\| DEBUG ' | tail -5
+  "$TAU/.venv/bin/python" scripts/tau3/write_probe4d.py prep 2>&1 | tail -3
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/write_probe4d.py sample --base "$BASE" --model "$SERVED" \
+    -n "${PROBE_N:-4}" --workers "${CONC:-6}" 2>&1 | grep -v -E '\| DEBUG ' | tail -5
+  .venv/bin/python scripts/tau3/write_probe4d.py analyze 2>&1 | tail -60
+  echo "probe4d end: $(date)"; grep -E "Prefix cache hit" "$LOG/vllm.log" | tail -1 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "probe3b" ]; then  # oracle branch G or C (docs/tau3_write_probe3_oracle_prereg.md, 补充二)
+  LLM_API_KEY="$VLLM_API_KEY" .venv/bin/python scripts/tau3/write_probe3b.py sample --cond "$COND" --base "$BASE" \
+    --model "$SERVED" -n "${PROBE_N:-8}" --workers "${CONC:-6}" 2>&1 | tail -10
+  .venv/bin/python scripts/tau3/write_probe3b.py analyze --cond "$COND" 2>&1 | tail -60
+  echo "probe3b end: $(date)"; grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+# Anthropic key for the user simulator (never printed)
+set -a; . "$HE/.env"; set +a
+NAME=${NAME:-smoke-${PBS_JOBID:-local}}
+SEL=(); if [ -n "${NUM_TASKS:-}" ]; then SEL=(--num-tasks "$NUM_TASKS")
+else T=${TASKS:-task_001:task_002:task_003}; SEL=(--task-ids ${T//:/ }); fi
+# Agent: no temperature, so vLLM applies the checkpoint's generation_config (temperature 1.0, top_p 0.95, top_k 20)
+AGENT_ARGS=$(BASE="$BASE" python3 -c "import json,os; print(json.dumps({'api_base': os.environ['BASE'], 'api_key': os.environ['VLLM_API_KEY']}))")
+USER_ARGS='{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}'
+if [ "${MODE:-native}" = "iv" ]; then  # input-intervention test (docs/tau3_input_intervention_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/input_iv.py run --base "$BASE" \
+    -k "${IV_K:-5}" --workers "${CONC:-8}" 2>&1 | tail -10
+  "$TAU/.venv/bin/python" scripts/tau3/input_iv.py analyze 2>&1 | tail -80
+  echo "iv end: $(date)"; grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "chibench" ]; then
+  # χ-Bench PA no-handbook baseline (docs/chibench_pa_baseline_prereg.md): apptainer two-container trials, Haiku judge
+  module load apptainer/1.5.0 2>/dev/null || true
+  set -a; . "$HE/.env"; set +a
+  export VLLM_KEY="$VLLM_API_KEY"
+  /home/users/astar/cfar/yux/data/harness-evolve/benchmarks/chi-bench/.venv/bin/python scripts/chibench/run_batch.py \
+    --domain "${CB_DOMAIN:-prior_auth_provider}" --out-root "/home/users/astar/cfar/yux/data/harness-evolve/benchmarks/chibench-runs/$NAME" \
+    --model "$SERVED" --base-url "$BASE" --api-key-env VLLM_KEY --conc "${CONC:-5}" --reps "${TRIALS:-1}" \
+    --agent-timeout "${CB_AGENT_TIMEOUT:-3600}" ${CB_TASKS:+--tasks ${CB_TASKS//:/ }} \
+    2>&1 | tee "/home/users/astar/cfar/yux/data/harness-evolve/benchmarks/chibench-runs/$NAME.log" | tail -40
+  echo "chibench end: $(date)"
+  grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+if [ "${DERIVESEL:-0}" = "1" ]; then  # P5 derive selectivity before any rollout (docs/tau3_positive_control_prereg.md)
+  LLM_API_KEY="$VLLM_API_KEY" "$TAU/.venv/bin/python" scripts/tau3/derive_sel.py run --base "$BASE" --model "$SERVED" \
+    --workers "${CONC:-6}" 2>&1 | grep -v -E '\| DEBUG ' | tail -40
+  "$TAU/.venv/bin/python" scripts/tau3/derive_sel.py analyze 2>&1 | tail -20
+  echo "derivesel end: $(date)"
+fi
+if [ "${MODE:-native}" = "branch" ]; then
+  # T1 (docs/tau3_T1_prereg.md): the arms in parallel on one vLLM, each from the same branch points in the same order.
+  ARMS=${ARMS:-"h0:agents/tau3_banking_seed K0:agents/tau3_T1/WG_K0 K5:agents/tau3_T1/WG_K5"}
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY"
+  PIDS=()
+  # source experiment (docs/tau3_source_prereg.md): FREEZE_<arm>=user|exec|both|none. A frozen executor goes
+  # through scripts/tau3/seed_proxy.py (seed = hash of the conversation); a frozen user caches its replies.
+  if env | grep -qE '^FREEZE_[A-Za-z0-9]+=(exec|both)$'; then
+    PROXY_PORT=$((VLLM_PORT + 100))
+    "$TAU/.venv/bin/python" scripts/tau3/seed_proxy.py --upstream "http://127.0.0.1:$VLLM_PORT" --port "$PROXY_PORT" \
+      > "$LOG/seed_proxy.log" 2>&1 &
+    sleep 5
+  fi
+  for arm in ${ARMS}; do
+    n=${arm%%:*}; ws=$HE/${arm#*:}
+    fv="FREEZE_${n}"; FZ=${!fv:-none}; FU=(); ARM_BASE=$BASE
+    case "$FZ" in user|both) FU=(--freeze-user) ;; esac
+    case "$FZ" in exec|both) ARM_BASE=http://127.0.0.1:$PROXY_PORT/v1 ;; esac
+    # per-arm task file (T1b top-up: BT_PREFIX=.../branch_tasks_rem -> branch_tasks_rem_<arm>.json) and per-arm CONC_<arm>
+    if [ -n "${BT_PREFIX:-}" ]; then BT="${BT_PREFIX}_${n}.json"; else BT=${BRANCH_TASKS:-$HE/experiments/tau3-T1/branch_tasks.json}; fi
+    # resume (DQ2-2 walltime top-up): BT_REM_FROM=<old NAME> -> drop ids already finished in $RUNS/<old NAME>-<arm>/*/tau2/results.json
+    if [ -n "${BT_REM_FROM:-}" ]; then
+      python3 "$HE/scripts/tau3/branch_remaining.py" "$BT" "$RUNS/${BT_REM_FROM}-$n" "$RUNS/$NAME-$n.rem.json" || { echo "remaining-branch build failed for $n"; exit 1; }
+      BT="$RUNS/$NAME-$n.rem.json"
+      if [ "$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$BT")" = "0" ]; then echo "$n: nothing left"; continue; fi
+    fi
+    IDS=$(python3 -c "import json,sys; print(' '.join(t['id'] for t in json.load(open(sys.argv[1]))))" "$BT")
+    cv="CONC_${n}"; AC=${!cv:-${CONC:-1}}
+    # faithful branches (scripts/tau3/native_seed.py): NSEED_<arm>=<seeds.json> seeds the worker with native messages
+    nv="NSEED_${n}"; NS=${!nv:-}
+    # DQ v2 eval-only arms (scripts/tau3/arg_replace.py): ARGREP_<arm>=<json config> -> TAU3_ARG_REPLACE for this arm only
+    av="ARGREP_${n}"; ARC=${!av:-}
+    .venv/bin/python scripts/he_hostexec_guard.py "$ws" || { echo "host-exec guard failed for $ws"; exit 1; }
+    mkdir -p "$RUNS/$NAME-$n"
+    ( LLM_BASE_URL="$ARM_BASE" TAU3_NATIVE_SEEDS="$NS" TAU3_ARG_REPLACE="$ARC" TAU3_ARG_REPLACE_LOG="$RUNS/$NAME-$n.argrep.jsonl" "$TAU/.venv/bin/python" scripts/tau3/run_eval.py --workspace "$ws" --jobs-dir "$RUNS/$NAME-$n" --tasks $IDS \
+        --branch-tasks "$BT" -k "${BRANCH_K:-1}" --n-concurrent "$AC" --retrieval-config "${RETRIEVAL:-bm25}" \
+        --user-llm-args "$USER_ARGS" "${FU[@]}" 2>&1 | grep -v -E '\| DEBUG ' > "$RUNS/$NAME-$n.log"; echo "$n run_eval exit=${PIPESTATUS[0]} $(date)" ) &
+    PIDS+=($!)
+  done
+  wait "${PIDS[@]}"
+  echo "branch end: $(date)"
+  grep -E "Avg throughput|generation throughput|Prefix cache hit" "$LOG/vllm.log" | tail -4 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "x22" ]; then
+  # 2x2 retest chg-1 x chg-2 (docs/x22_chg1_chg2_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" TAU="$TAU"
+  for w in experiments/he-tau3-e2e-loop/runs/iteration_00{1,2,4}/input/workspace experiments/x22-chg1-chg2/ws/h0c1; do
+    .venv/bin/python scripts/he_hostexec_guard.py "$w" || { echo "host-exec guard failed: $w"; exit 1; }
+  done
+  ARMPAR=${ARMPAR:-0} CONC=${CONC:-4} .venv/bin/python scripts/tau3/x22_run.py 2>&1 | tee -a experiments/x22-chg1-chg2/driver.log
+  echo "x22 end: $(date)"; exit 0
+fi
+if [ "${MODE:-native}" = "h0rep" ]; then
+  # h0 on this server in the original loop config, several seeds in parallel (docs/h0_orion_rep_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY"
+  H0WS=$HE/experiments/he-tau3-e2e-loop/runs/iteration_001/input/workspace
+  OUTR=$HE/experiments/h0-orion-rep
+  .venv/bin/python scripts/he_hostexec_guard.py "$H0WS" || { echo "host-exec guard failed for h0"; exit 1; }
+  H0T=$(.venv/bin/python -c "import yaml; print(' '.join(yaml.safe_load(open('configs/experiments/he-tau3-e2e-loop.yaml'))['task_names']))")
+  PIDS=()
+  for sd in ${H0REP_SEEDS:-300 301 302 303}; do [ "$sd" = none ] && continue
+    d=$OUTR/s$sd; [ -f "$d/done" ] && continue
+    [ -d "$d" ] && mv "$d" "$d.partial-$(date +%s)"; mkdir -p "$d"
+    ( "$TAU/.venv/bin/python" scripts/tau3/run_eval.py --workspace "$H0WS" --jobs-dir "$d/jobs" --tasks $H0T \
+        -k 2 --n-concurrent "${CONC:-4}" --retrieval-config bm25 --seed "$sd" --user-llm-args "$USER_ARGS" 2>&1 \
+        | grep -v -E '\| DEBUG ' > "$d/run_eval.log"; rc=${PIPESTATUS[0]}; echo "h0rep s$sd exit=$rc $(date)"
+      [ "$rc" = "0" ] && touch "$d/done" ) &
+    PIDS+=($!)
+  done
+  # DLOOP=1: two AHE loops on the same server (docs/D_loop_highshare_prereg.md), 3 iterations + final eval 4.
+  if [ "${DLOOP:-0}" = "1" ]; then
+    export PATH=$HE/.venv/bin:$PATH
+    if ! command -v git > /dev/null; then echo "DLOOP: git not found on $(hostname): loops skipped"
+    else
+      AB=$(.venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('ANTHROPIC_BASE_URL') or 'https://api.anthropic.com')")
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${AB%/}/v1/models"); echo "DLOOP: Anthropic HTTP $code from $(hostname)"
+      SITE="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+      echo "import os, sys; os.environ.get('HE_USAGE_LOG') and (sys.path.append('$HE/scripts/usage_hook') or __import__('he_usage_hook').install())" > "$SITE/zz_he_usage_log.pth"
+      for arm in Q V; do
+        EXP=he-tau3-dloop-$arm; CFG=configs/experiments/$EXP.yaml; mkdir -p experiments/$EXP
+        ( HE_USAGE_LOG="$HE/experiments/$EXP/haiku_usage.jsonl" HE_USAGE_STEP=run \
+            .venv/bin/python evolve_ahe.py --config "$CFG" --experiment "$EXP" --start-iteration 1 \
+            >> experiments/$EXP/run.log 2>&1; echo "DLOOP $arm run exit=$? $(date)"
+          OV="$HE/experiments/$EXP/step_eval_4.yaml"
+          { echo "_base: \"$HE/$CFG\""; echo "max_iterations: 4"; echo "target_pass_rate: 0.0"; } > "$OV"
+          .venv/bin/python evolve_ahe.py --config "$OV" --experiment "$EXP" --start-iteration 4 \
+            >> experiments/$EXP/step_eval_4.log 2>&1; echo "DLOOP $arm final eval exit=$? $(date)" ) &
+        PIDS+=($!)
+      done
+    fi
+  fi
+  wait "${PIDS[@]}"
+  echo "h0rep end: $(date)"; exit 0
+fi
+if [ "${MODE:-native}" = "ahe" ]; then  # one real AHE loop, unchanged (docs/shadow_ahe_loop_prereg.md); EXP=<config name>
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" PATH=$HE/.venv/bin:$PATH
+  command -v git > /dev/null || { echo "ahe: git not found on $(hostname)"; exit 1; }
+  AB=$(.venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('ANTHROPIC_BASE_URL') or 'https://api.anthropic.com')")
+  echo "ahe: Anthropic HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${AB%/}/v1/models") from $(hostname)"
+  SITE="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+  echo "import os, sys; os.environ.get('HE_USAGE_LOG') and (sys.path.append('$HE/scripts/usage_hook') or __import__('he_usage_hook').install())" > "$SITE/zz_he_usage_log.pth"
+  CFG=configs/experiments/$EXP.yaml; mkdir -p experiments/$EXP
+  if [ "${START_IT:-1}" -le 3 ]; then
+    HE_USAGE_LOG="$HE/experiments/$EXP/haiku_usage.jsonl" HE_USAGE_STEP=run \
+      .venv/bin/python evolve_ahe.py --config "$CFG" --experiment "$EXP" --start-iteration "${START_IT:-1}" >> experiments/$EXP/run.log 2>&1
+    echo "ahe run exit=$? $(date)"
+  fi
+  OV="$HE/experiments/$EXP/step_eval_4.yaml"
+  { echo "_base: \"$HE/$CFG\""; echo "max_iterations: 4"; echo "target_pass_rate: 0.0"; } > "$OV"
+  HE_USAGE_LOG="$HE/experiments/$EXP/haiku_usage.jsonl" HE_USAGE_STEP=eval4 \
+    .venv/bin/python evolve_ahe.py --config "$OV" --experiment "$EXP" --start-iteration 4 >> experiments/$EXP/step_eval_4.log 2>&1
+  echo "ahe final eval exit=$? $(date)"; exit 0
+fi
+if [ "${MODE:-native}" = "h2rerun" ]; then  # H² final-harness rerun (docs/harness2_tau3_pilot_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" TAU USER_ARGS
+  bash scripts/tau3/h2_final_rerun.sh; rc=$?
+  echo "h2rerun exit=$rc $(date)"; exit $rc
+fi
+if [ "${MODE:-native}" = "altk" ]; then  # ALTK-Evolve P1/P2 (docs/altk_tau3_prereg.md); STAGE=A|B
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" TAU USER_ARGS
+  STAGE=${STAGE:?} bash scripts/tau3/altk_stage.sh; rc=$?
+  echo "altk stage $STAGE exit=$rc $(date)"; exit $rc
+fi
+if [ "${MODE:-native}" = "h2pilot" ]; then  # Harness² library ON vs OFF pilot (docs/harness2_tau3_pilot_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" PATH=$HE/.venv/bin:$PATH
+  AB=$(.venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('ANTHROPIC_BASE_URL') or 'https://api.anthropic.com')")
+  echo "h2pilot: Anthropic HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${AB%/}/v1/models") from $(hostname)"
+  CONC=${CONC:-16} SEED=${H2_SEED:-300} MAX_USD=${MAX_USD:-6} bash scripts/tau3/h2_pilot.sh
+  echo "h2pilot exit=$? $(date)"; exit 0
+fi
+if [ "${MODE:-native}" = "h2force" ]; then  # Harness² forced-open library entries + k=4 rerun (docs/h2_force_open_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" PATH=$HE/.venv/bin:$PATH TAU USER_ARGS
+  AB=$(.venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('ANTHROPIC_BASE_URL') or 'https://api.anthropic.com')")
+  echo "h2force: Anthropic HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${AB%/}/v1/models") from $(hostname)"
+  CONC=${CONC:-16} SEED=${H2_SEED:-300} MAX_USD=${MAX_USD:-2.6} RERUN_K=${RERUN_K:-4} RERUN_SEED=${RERUN_SEED:-301} \
+    bash scripts/tau3/h2_force.sh; rc=$?
+  echo "h2force exit=$rc $(date)"; exit $rc
+fi
+if [ "${MODE:-native}" = "h2aa" ]; then  # Harness² OFF-arm A/A replicate + k=4 rerun (loops/harness2_tau3/run_force.py --aa-off)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" PATH=$HE/.venv/bin:$PATH TAU USER_ARGS
+  AB=$(.venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('ANTHROPIC_BASE_URL') or 'https://api.anthropic.com')")
+  echo "h2aa: Anthropic HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${AB%/}/v1/models") from $(hostname)"
+  CONC=${CONC:-16} SEED=${H2_SEED:-300} MAX_USD=${MAX_USD:-2.4} RERUN_K=${RERUN_K:-4} RERUN_SEED=${RERUN_SEED:-301} \
+    bash scripts/tau3/h2_aa.sh; rc=$?
+  echo "h2aa exit=$rc $(date)"; exit $rc
+fi
+if [ "${MODE:-native}" = "shadow" ]; then  # shadow re-evaluation of round R: W_R vs C_(R+1), paired seeds (docs/shadow_ahe_loop_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY"
+  R=${SHADOW_R:?}; RUNS=$HE/experiments/$EXP/runs; SD=$HE/experiments/$EXP/shadow/r$R
+  W=$RUNS/iteration_$(printf %03d $R)/input/workspace; C=$RUNS/iteration_$(printf %03d $((R+1)))/input/workspace
+  T=$(cat "$SD/tasks.txt"); [ -n "$T" ] || { echo "shadow: empty task list"; exit 1; }
+  PIDS=()
+  for v in W C; do
+    ws=${!v}; d=$SD/$v; [ -f "$d/done" ] && continue
+    .venv/bin/python scripts/he_hostexec_guard.py "$ws" || { echo "host-exec guard failed for $v ($ws)"; exit 1; }
+    [ -d "$d" ] && mv "$d" "$d.partial-$(date +%s)"; mkdir -p "$d"
+    ( "$TAU/.venv/bin/python" scripts/tau3/run_eval.py --workspace "$ws" --jobs-dir "$d/jobs" --tasks $T \
+        -k "${SHADOW_K:-8}" --n-concurrent "${CONC:-8}" --retrieval-config bm25 --seed "${SHADOW_SEED:-400}" --user-llm-args "$USER_ARGS" 2>&1 \
+        | grep -v -E '\| DEBUG ' > "$d/run_eval.log"; rc=${PIPESTATUS[0]}; echo "shadow r$R $v exit=$rc $(date)"
+      [ "$rc" = "0" ] && touch "$d/done" ) &
+    PIDS+=($!)
+  done
+  wait "${PIDS[@]}"; echo "shadow end: $(date)"; exit 0
+fi
+if [ "${MODE:-native}" = "mhloop" ]; then
+  # Meta-Harness loop on τ³ (loops/meta_harness/mh_loop.py) + AHE h3 eval in parallel (docs/mh_tau3_loop_prereg.md)
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY"
+  H3WS=$HE/experiments/he-tau3-e2e-loop/runs/iteration_004/input/workspace
+  H3OUT=$HE/experiments/he-tau3-e2e-loop/h3_eval_orion
+  H3PID=""
+  if [ "${AHE_H3:-1}" = "1" ] && [ ! -f "$H3OUT/done" ]; then
+    .venv/bin/python scripts/he_hostexec_guard.py "$H3WS" || { echo "host-exec guard failed for h3"; exit 1; }
+    mkdir -p "$H3OUT"
+    H3T=$(.venv/bin/python -c "import yaml; print(' '.join(yaml.safe_load(open('configs/experiments/he-tau3-e2e-loop.yaml'))['task_names']))")
+    ( "$TAU/.venv/bin/python" scripts/tau3/run_eval.py --workspace "$H3WS" --jobs-dir "$H3OUT/jobs" --tasks $H3T \
+        -k 2 --n-concurrent "${CONC:-4}" --retrieval-config bm25 --seed 300 --user-llm-args "$USER_ARGS" 2>&1 \
+        | grep -v -E '\| DEBUG ' > "$H3OUT/run_eval.log"; rc=${PIPESTATUS[0]}; echo "AHE h3 run_eval exit=$rc $(date)"
+      [ "$rc" = "0" ] && touch "$H3OUT/done" ) &
+    H3PID=$!
+  fi
+  mkdir -p experiments/mh-tau3-loop
+  CONC=${CONC:-4} .venv/bin/python loops/meta_harness/mh_loop.py run --iters "${MH_ITERS:-3}" 2>&1 \
+    | grep -v -E '^\s+[A-Z0-9_]+=|^\[env\]' | tee -a experiments/mh-tau3-loop/loop.log
+  [ -n "$H3PID" ] && wait "$H3PID"
+  echo "mhloop end: $(date)"; grep -E "Prefix cache hit" "$LOG/vllm.log" | tail -1 || true
+  exit 0
+fi
+if [ "${MODE:-native}" = "adapter" ]; then
+  # AHE harness through the τ³ bridge (scripts/tau3): WS=<workspace, default the seed>, K=<trials per task>
+  WS=${WS:-$HE/agents/tau3_banking_seed}
+  .venv/bin/python scripts/he_hostexec_guard.py "$WS" || { echo "host-exec guard failed: not starting"; exit 1; }
+  export LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY"
+  mkdir -p "$RUNS/$NAME"
+  "$TAU/.venv/bin/python" scripts/tau3/run_eval.py --workspace "$WS" --jobs-dir "$RUNS/$NAME" \
+    --tasks ${T//:/ } -k "${TRIALS:-1}" --n-concurrent "${CONC:-2}" --retrieval-config "${RETRIEVAL:-bm25}" --seed "${SEED:-300}" \
+    --user-llm-args "$USER_ARGS" 2>&1 | grep -v -E '\| DEBUG ' | tee "$RUNS/$NAME.log" | tail -40
+  echo "run_eval exit=${PIPESTATUS[0]}  end: $(date)"
+  grep -E "Avg throughput|generation throughput" "$LOG/vllm.log" | tail -3 || true
+  exit 0
+fi
+cd "$TAU"
+.venv/bin/tau2 run --domain banking_knowledge --retrieval-config "${RETRIEVAL:-bm25}" "${SEL[@]}" \
+  --num-trials "${TRIALS:-1}" --max-concurrency "${CONC:-2}" \
+  --agent-llm "openai/$SERVED" --agent-llm-args "$AGENT_ARGS" \
+  --user-llm anthropic/claude-haiku-5-5 --user-llm-args "$USER_ARGS" \
+  --save-to "$RUNS/$NAME" --log-level INFO 2>&1 | grep -v -E '\| DEBUG ' | tee "$RUNS/$NAME.log" | tail -60
+echo "tau2 exit=${PIPESTATUS[0]}  end: $(date)"
+grep -E "Avg throughput|generation throughput" "$HE/$LOG/vllm.log" | tail -3 || true

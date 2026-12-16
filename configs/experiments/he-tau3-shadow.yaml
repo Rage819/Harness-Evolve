@@ -1,0 +1,7 @@
+_base: "./he-tau3-e2e-loop.yaml"
+_name: "he-tau3-shadow"
+_description: "Real AHE loop on tau3-banking, unchanged except server load (docs/shadow_ahe_loop_prereg.md): same 30 tasks, k=2, 3 iterations + final eval, Haiku 5.5 debugger/proposer/user sim, Qwen3.8-27B TP2 on orion, n_concurrent 16. Each round's decision is shadow re-evaluated in separate jobs."
+_tags: ["ahe", "tau3-banking", "shadow-eval"]
+harbor:
+  k: 2
+  n_concurrent: 16

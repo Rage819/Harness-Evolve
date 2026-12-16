@@ -1,0 +1,13 @@
+type: tool
+name: get_user_information_by_id
+description: Get the information (date of birth, email, phone number, address) for a user by their user id.
+input_schema:
+  properties:
+    user_id:
+      description: The ID of the user
+      title: User Id
+      type: string
+  required:
+  - user_id
+  title: parameters
+  type: object

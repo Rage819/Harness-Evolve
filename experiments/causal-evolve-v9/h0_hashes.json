@@ -1,0 +1,28 @@
+{
+ "source": "agents/appworld_seed + AHE fresh-init code_agent_patch",
+ "files": {
+  "README.md": "e6c8ef16001aa23354e32685965feb2481eb5b0a41bb0a96670742d395fdc35c",
+  "code_agent.yaml": "fb3339a944ca543655c8d58222b3e8752c2cca9488ca9b4f568aecd0a39c2620",
+  "middleware/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "middleware/react_text_protocol.py": "3ab7ff7a18a904732deff5b475105341d2afd857d9ab2dcb48f27fe76fed401a",
+  "systemprompt.md": "fff25a110ed3558c9be201989032830a694f8334c61e2a8a83d2309ea4e7fcdd",
+  "tool_descriptions/execute_code.tool.yaml": "d299fc5dcc19d31bbce4a2baf205ba92b92e6d835f7a3379b3fed6ca54950211",
+  "tools/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "tools/native.py": "9e62ef760fdac078fbc19a9b49167c29523a9783f616530b4e5ee7f737abdea5"
+ },
+ "tree_sha256": "c94a9e25698ac41b3c1b8fea207280bfa640d9a6d81900bce83a101a0d7867b2",
+ "matches": "experiments/main-mh-aw/h0_hashes.json (tree c94a9e25698ac41b3c1b8fea207280bfa640d9a6d81900bce83a101a0d7867b2)",
+ "code_agent_patch": {
+  "llm_config": {
+   "stream": true,
+   "api_type": "openai_chat_completion",
+   "max_tokens": "__DELETE__",
+   "max_output_tokens": "__DELETE__",
+   "reasoning": "__DELETE__",
+   "reasoning_effort": "__DELETE__"
+  },
+  "tool_call_mode": "openai",
+  "retry_attempts": 8,
+  "max_context_tokens": 262144
+ }
+}

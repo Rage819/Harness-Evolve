@@ -1,0 +1,77 @@
+{
+  "name": "aw_hf_v9",
+  "bench": "appworld",
+  "out_dir": "experiments/causal-evolve-v9/runs/aw_hf_v9",
+  "split": "evolution",
+  "n_tasks": 135,
+  "rounds": 6,
+  "train_k": 2,
+  "seed_base": 34000000,
+  "assign_seed": 20261212,
+  "max_edits": 3,
+  "max_active": 10,
+  "max_vetoes": 3,
+  "relations": {
+    "min_effect": 0.15,
+    "min_true": 4,
+    "min_false": 3,
+    "min_fail_tasks": 2,
+    "min_lto_tasks": 1
+  },
+  "haiku": {
+    "model": "claude-haiku-5-5",
+    "effort": "medium",
+    "total_cap": 6.5,
+    "stage_caps": {
+      "propose": 0.15,
+      "statements": 0.4,
+      "group": 0.15,
+      "qtext": 0.1,
+      "succ": 0.3,
+      "contrast": 0.1,
+      "debugger": 1.0,
+      "dbg_extract": 0.05,
+      "proposer": 0.2,
+      "causal_rel": 0.1
+    },
+    "threads": 1
+  },
+  "usersim": {
+    "est_per_run": 0.0,
+    "final_cap": 0.0
+  },
+  "final": {
+    "enabled": false,
+    "split": "none",
+    "k": 3,
+    "seed_base": 34500000
+  },
+  "executor": {
+    "model": "Qwen3.8-27B BF16 (vLLM, profile qwen38-27b-bf16-tp1)",
+    "par": 16,
+    "per": 1,
+    "max_seqs": 16
+  },
+  "dry": null,
+  "aw_split": "hf",
+  "semantic": {
+    "threads": 6
+  },
+  "ahe_debugger": {
+    "enabled": true,
+    "est_task_usd": 0.0065
+  },
+  "ahe_proposer": {
+    "enabled": true,
+    "est_usd": 0.02,
+    "max_units": 8,
+    "timeout_min": 60
+  },
+  "causal_relations": {},
+  "policy": {
+    "revision": "feedback-only-v3",
+    "alpha": 0.05,
+    "margin": 0.03,
+    "coverage": 0.9
+  }
+}

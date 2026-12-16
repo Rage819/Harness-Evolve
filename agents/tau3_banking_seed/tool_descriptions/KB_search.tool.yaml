@@ -1,0 +1,13 @@
+type: tool
+name: KB_search
+description: Search the knowledge base for relevant documents.
+input_schema:
+  properties:
+    query:
+      description: The search query to find relevant documents
+      title: Query
+      type: string
+  required:
+  - query
+  title: parameters
+  type: object

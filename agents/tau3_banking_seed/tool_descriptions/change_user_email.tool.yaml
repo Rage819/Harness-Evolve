@@ -1,0 +1,18 @@
+type: tool
+name: change_user_email
+description: Change the email address for a user.
+input_schema:
+  properties:
+    user_id:
+      description: The ID of the user whose email should be changed
+      title: User Id
+      type: string
+    new_email:
+      description: The new email address to set for the user
+      title: New Email
+      type: string
+  required:
+  - user_id
+  - new_email
+  title: parameters
+  type: object

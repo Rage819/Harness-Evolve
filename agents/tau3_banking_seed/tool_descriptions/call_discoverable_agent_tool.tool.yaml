@@ -1,0 +1,23 @@
+type: tool
+name: call_discoverable_agent_tool
+description: 'Call an agent discoverable tool that you have previously unlocked.
+
+
+  Use this after unlocking a tool with `unlock_discoverable_agent_tool`. The knowledge base
+
+  will tell you which tool to use and what arguments to provide.'
+input_schema:
+  properties:
+    agent_tool_name:
+      description: The name of the agent discoverable tool to call
+      title: Agent Tool Name
+      type: string
+    arguments:
+      default: '{}'
+      description: 'JSON string of arguments for the tool (e.g., ''{"user_id": "abc123"}'')'
+      title: Arguments
+      type: string
+  required:
+  - agent_tool_name
+  title: parameters
+  type: object

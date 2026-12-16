@@ -1,0 +1,17 @@
+_base: "./he-tau3-bank-qwen38-haiku55.yaml"
+_name: "he-tau3-bank-plumbing-test"
+_description: "Login-node plumbing test of the τ³ backend inside the full AHE loop (eval 1 → debugger → proposer → eval 2). The executor is Claude Haiku 5.5 through Anthropic's OpenAI-compatible endpoint instead of the vLLM Qwen server, so no GPU is needed. Not an experiment: results only show that the pipeline works."
+_tags: ["ahe", "tau3-banking", "plumbing-test", "claude-haiku-5-5"]
+
+task_names: ["task_001", "task_003"]
+max_iterations: 2
+target_pass_rate: 1.0
+
+harbor:
+  k: 1
+  n_concurrent: 2
+
+llm:
+  api_key: "${ANTHROPIC_API_KEY}"
+  base_url: "https://api.anthropic.com/v1/"
+  model: "claude-haiku-5-5"

@@ -1,0 +1,14 @@
+type: tool
+name: execute_code
+description: >-
+  Run Python code in the task's AppWorld Python REPL (variables persist between calls; app APIs are reached
+  through the `apis` object, e.g. apis.spotify.login(...)) and return what it printed, "Execution successful." when it
+  printed nothing, or "Execution failed. Traceback: ..." on an error.
+input_schema:
+  type: object
+  properties:
+    code:
+      type: string
+      description: Python code to execute.
+  required:
+  - code

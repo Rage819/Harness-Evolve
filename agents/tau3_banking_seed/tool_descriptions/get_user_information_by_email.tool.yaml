@@ -1,0 +1,13 @@
+type: tool
+name: get_user_information_by_email
+description: Get the information (date of birth, email, phone number, address) for a user by their email.
+input_schema:
+  properties:
+    email:
+      description: The email of the user
+      title: Email
+      type: string
+  required:
+  - email
+  title: parameters
+  type: object

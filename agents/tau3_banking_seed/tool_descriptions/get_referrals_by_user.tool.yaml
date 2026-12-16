@@ -1,0 +1,13 @@
+type: tool
+name: get_referrals_by_user
+description: Get all referrals made by a user.
+input_schema:
+  properties:
+    user_id:
+      description: The ID of the user (referrer) to look up referrals for
+      title: User Id
+      type: string
+  required:
+  - user_id
+  title: parameters
+  type: object

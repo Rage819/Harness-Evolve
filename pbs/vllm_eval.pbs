@@ -1,0 +1,164 @@
+#!/bin/bash
+# Eval of one harness snapshot with the executor model served by vLLM on this GPU node.
+# The executor runs host-side (harbor.agent_import_path: he_nexau_host_agent:NexAUHost), so only the
+# task environment is in E2B. Pass variables with qsub -v:
+#   EXP=<experiment dir name under experiments/>  ITER=<iteration number>  CFG=<config yaml>
+#   MODE=heldout (default): scripts/eval_held_out_iters.py on runs/iteration_<ITER>/input/workspace; ITER may
+#     list several iterations separated by colons (ITER=1:3; qsub -v splits on commas), evaluated one after
+#     the other on the same server.
+#   MODE=ahe-run: a whole evolution run in this job, evolve_ahe.py --start-iteration ITER --skip-eval with
+#     CFG as is (iteration ITER's evaluation and debugger analysis must already be under runs/; with
+#     SKIP_EVAL=0 the job evaluates iteration ITER itself, e.g. a fresh h0). Needed for
+#     Best-of-N, which keeps the winner's evaluation in memory for the next round; the debugger and the
+#     proposers then call Anthropic from the GPU node (checked before the model server starts), and the
+#     GPU idles while they run.
+#   MODE=ahe-eval: the eval step of an evolution run, like scripts/he_step.sh eval <ITER> (evolve_ahe.py
+#     with max_iterations ITER and target_pass_rate 0, so it stops after the eval); K=<n> overrides harbor.k.
+#     The ADB + evolve steps run on the login node (scripts/he_step.sh evolve <ITER>): they need no GPU.
+#   PROFILE=<executor model, see pbs/vllm_profiles.sh; default gpt-oss-20b>. The served name must match the
+#   config's llm.model. A *-tp2 profile needs 2 GPUs (qsub -l select=1:ngpus=2, walltime > 2 h: g2 queue).
+#   MAXLEN / GPU_UTIL / READY_MIN override the profile's --max-model-len (-1 = vLLM auto-fit to the KV cache),
+#   --gpu-memory-utilization and minutes to wait for the server. CTX_FROM_SERVER=1 (MODE=ahe-eval): read the
+#   served max_model_len and set NexAU's max_context_tokens to it minus 16384 (one reply) minus CTX_MARGIN
+#   (default 4096), written into the step overlay; needed when the KV cache is smaller than 131072 tokens.
+#   DP=<n> serves n data-parallel replicas, one per GPU, behind the same endpoint (request with
+#   qsub -l select=1:ngpus=<n>; two or three GPUs go to the g2 queue).
+# Every job first logs the GPU/driver and runs scripts/vllm_smoke.py (tool calls through the profile's
+# APIs, decode speed); the eval only starts if that passes. SMOKE=1 stops after it.
+# SU are charged for the time the job actually runs (about 64 SU per A100-hour), not for the walltime
+# limit; a limit above 2 h routes the job to the g1 queue, which is usually shorter than gdev.
+#PBS -N he_vllm_eval
+#PBS -P personal
+#PBS -q normal
+#PBS -l select=1:ngpus=1
+#PBS -l walltime=03:00:00
+#PBS -j oe
+#PBS -o /scratch/users/astar/cfar/yux/tangxj/Harness-Evolve/pbs/logs/
+set -uo pipefail
+cd /scratch/users/astar/cfar/yux/tangxj/Harness-Evolve
+# git for evolve_ahe.py's workspace repo: compute nodes have no /usr/bin/git, use the site module's build
+export PATH=/app/apps/git/2.39.2/bin:$HOME/.local/bin:$PATH
+VLLM_VENV=${VLLM_VENV:-/scratch/users/astar/cfar/yux/tangxj/envs/vllm-0.32.0-cu129}
+source pbs/vllm_profiles.sh
+set_profile "${PROFILE:-gpt-oss-20b}" || exit 1
+check_gpus $((TP * ${DP:-1})) || exit 1
+if [ "${DP:-1}" -gt 1 ]; then MODEL_ARGS+=(--data-parallel-size "$DP"); fi
+LOG=pbs/logs/vllm_${PBS_JOBID:-local}
+mkdir -p "$LOG"
+# Preflight before any GPU time is used: tools the eval step needs, then the host-exec guard (the executor
+# runs host-side, so a harness whose code would act on this node is refused).
+command -v git > /dev/null || { echo "git not found on $(hostname): not starting"; exit 1; }
+if [ "${MODE:-heldout}" = "ahe-run" ]; then  # the debugger and the proposers call Anthropic from this node
+  AB=$(.venv/bin/python -c "from dotenv import dotenv_values; print(dotenv_values('.env').get('ANTHROPIC_BASE_URL') or 'https://api.anthropic.com')")
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${AB%/}/v1/models")
+  [ "$code" != "000" ] || { echo "Anthropic API not reachable from $(hostname): not starting"; exit 1; }
+  echo "Anthropic API reachable from $(hostname) (HTTP $code without a key)"
+fi
+# MODE=heldout may list several iterations (ITER=1:3): every snapshot must exist and pass the guard.
+ITER=${ITER:-}; ITER=${ITER//:/,}
+if [ "${MODE:-heldout}" = "ahe-eval" ] || [ "${MODE:-heldout}" = "ahe-run" ]; then WSS=("experiments/$EXP/workspace")
+else WSS=(); for i in ${ITER//,/ }; do WSS+=("experiments/$EXP/runs/$(printf 'iteration_%03d' "$i")/input/workspace"); done; fi
+for WS in "${WSS[@]}"; do
+  if [ -d "$WS" ]; then
+    .venv/bin/python scripts/he_hostexec_guard.py "$WS" || { echo "host-exec guard failed: not starting"; exit 1; }
+  elif [ "${MODE:-heldout}" = "heldout" ]; then
+    echo "no harness snapshot $WS: not starting"; exit 1
+  fi
+done
+echo "node: $(hostname)  start: $(date)  PROFILE=${PROFILE:-gpt-oss-20b} DP=${DP:-1} EXP=${EXP:-} ITER=${ITER:-} CFG=${CFG:-} SMOKE=${SMOKE:-0}"
+nvidia-smi > "$LOG/nvidia-smi.txt" 2>&1; head -12 "$LOG/nvidia-smi.txt"
+
+# FlashInfer kernels are JIT-compiled (ninja + nvcc), which the node lacks, and there is no prebuilt
+# flashinfer-cubin for 0.7.0.post1: use vLLM's PyTorch sampler, and each profile pins the TRITON_ATTN
+# attention backend (vLLM otherwise picks FlashInfer for Qwen3.8's head_dim 256). The Marlin kernels
+# (MXFP4 MoE, INT4 W4A16) and the FLA linear-attention kernels do not use FlashInfer. The Qwen profiles cap
+# --max-num-seqs at 16 (at most 6-8 agents run at once): each sequence needs one linear-attention state block,
+# and with MTP only 218 fit, below vLLM's default of 256.
+export VLLM_USE_FLASHINFER_SAMPLER=0
+# fresh key per job; the server listens on localhost only, on a free port: compute nodes are shared
+# between jobs, and once another user's server already held 8000 (the configs read VLLM_PORT)
+export VLLM_API_KEY=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+export VLLM_PORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
+BASE=http://127.0.0.1:$VLLM_PORT/v1
+echo "vllm port: $VLLM_PORT"
+"$VLLM_VENV/bin/vllm" serve "$MODEL_DIR" --served-model-name "$SERVED" \
+  --host 127.0.0.1 --port "$VLLM_PORT" --api-key "$VLLM_API_KEY" \
+  --max-model-len "${MAXLEN:-$MAXLEN_DEFAULT}" --gpu-memory-utilization "${GPU_UTIL:-$GPU_UTIL_DEFAULT}" \
+  "${MODEL_ARGS[@]}" \
+  > "$LOG/vllm.log" 2>&1 &
+VLLM_PID=$!
+trap 'kill $VLLM_PID 2>/dev/null; wait $VLLM_PID 2>/dev/null; echo "vllm stopped: $(date)"' EXIT
+
+# ready = our process is alive and the endpoint lists our served name (not just any server on the port)
+ours() {
+  kill -0 $VLLM_PID 2>/dev/null || return 1
+  local m; m=$(curl -sf -H "Authorization: Bearer $VLLM_API_KEY" "$BASE/models") && [[ "$m" == *"\"$SERVED\""* ]]
+}
+READY_MIN=${READY_MIN:-$READY_MIN_DEFAULT}
+for i in $(seq 1 $((READY_MIN * 6))); do  # load + compile
+  ours && break
+  kill -0 $VLLM_PID 2>/dev/null || { echo "vllm exited during startup"; tail -40 "$LOG/vllm.log"; exit 1; }
+  sleep 10
+done
+ours || { echo "vllm not ready after $READY_MIN min"; tail -40 "$LOG/vllm.log"; exit 1; }
+echo "vllm ready: $(date)"
+SERVED_LEN=$(curl -sf -H "Authorization: Bearer $VLLM_API_KEY" "$BASE/models" | python3 -c "import json,sys; print(json.load(sys.stdin)['data'][0].get('max_model_len'))")
+echo "served max_model_len: $SERVED_LEN"
+grep -E "GPU KV cache size|Maximum concurrency|max_model_len" "$LOG/vllm.log" | tail -4 || true
+
+.venv/bin/python scripts/vllm_smoke.py --model "$SERVED" --checks "$CHECKS" --base "$BASE" \
+  --max-tokens "$SMOKE_MAX_TOKENS" > "$LOG/smoke.txt" 2>&1
+SMOKE_RC=$?
+echo "smoke exit=$SMOKE_RC"; cat "$LOG/smoke.txt"
+[ "$SMOKE_RC" = "0" ] || { echo "smoke test failed: not starting the eval"; exit 1; }
+[ "${SMOKE:-0}" = "1" ] && exit 0
+
+source .venv/bin/activate
+if [ "${MODE:-heldout}" = "ahe-eval" ]; then
+  mkdir -p "experiments/$EXP"
+  OVERLAY="$PWD/experiments/$EXP/step_eval_${ITER}.yaml"
+  { echo "_base: \"$PWD/$CFG\""; echo "max_iterations: $ITER"; echo "target_pass_rate: 0.0"
+    [ -n "${K:-}" ] && printf 'harbor:\n  k: %s\n' "$K"
+    if [ "${CTX_FROM_SERVER:-0}" = "1" ]; then
+      CTX=$((SERVED_LEN - 16384 - ${CTX_MARGIN:-4096}))
+      [ "$CTX" -ge 16384 ] || { echo "served max_model_len $SERVED_LEN leaves no context: not starting" >&2; exit 1; }
+      printf 'code_agent_patch:\n  max_context_tokens: %s\n' "$CTX"
+    fi; } > "$OVERLAY" || exit 1
+  echo "step overlay:"; cat "$OVERLAY"
+  python evolve_ahe.py --config "$OVERLAY" --experiment "$EXP" --start-iteration "$ITER" \
+    2>&1 | tee -a "experiments/$EXP/step_eval_${ITER}.log"
+elif [ "${MODE}" = "ahe-run" ]; then
+  # SKIP_EVAL=0 evaluates iteration ITER's harness in this job instead of reusing an evaluation under runs/
+  SKIP=(); [ "${SKIP_EVAL:-1}" = "1" ] && SKIP=(--skip-eval)
+  mkdir -p "experiments/$EXP"
+  HE_USAGE_LOG="$PWD/experiments/$EXP/sonnet_usage.jsonl" HE_USAGE_STEP=run \
+    python evolve_ahe.py --config "$CFG" --experiment "$EXP" --start-iteration "$ITER" "${SKIP[@]}" \
+    2>&1 | tee -a "experiments/$EXP/run.log"
+  # FINAL_EVAL=<n> (docs/e2e_loop_prereg_draft.md): after the run, evaluate the last evolved harness as iteration n
+  # (max_iterations n, target 0: stops right after the eval); HELDOUT_TASKS=<file with task ids> + HELDOUT_K: then
+  # evaluate that iteration's snapshot on those held-out tasks with scripts/tau3/run_eval.py (same seed and sim).
+  if [ -n "${FINAL_EVAL:-}" ]; then
+    OV="$PWD/experiments/$EXP/step_eval_${FINAL_EVAL}.yaml"
+    { echo "_base: \"$PWD/$CFG\""; echo "max_iterations: $FINAL_EVAL"; echo "target_pass_rate: 0.0"; } > "$OV"
+    python evolve_ahe.py --config "$OV" --experiment "$EXP" --start-iteration "$FINAL_EVAL" \
+      2>&1 | tee -a "experiments/$EXP/step_eval_${FINAL_EVAL}.log"
+    if [ -n "${HELDOUT_TASKS:-}" ]; then
+      HWS="experiments/$EXP/runs/$(printf 'iteration_%03d' "$FINAL_EVAL")/input/workspace"
+      .venv/bin/python scripts/he_hostexec_guard.py "$HWS" || { echo "host-exec guard failed for $HWS"; exit 1; }
+      LLM_MODEL="$SERVED" LLM_BASE_URL="$BASE" LLM_API_KEY="$VLLM_API_KEY" \
+        /home/users/astar/cfar/yux/data/harness-evolve/benchmarks/tau2-bench/.venv/bin/python scripts/tau3/run_eval.py \
+        --workspace "$PWD/$HWS" --jobs-dir "$PWD/experiments/$EXP/heldout_iter${FINAL_EVAL}" -k "${HELDOUT_K:-2}" \
+        --n-concurrent "${HELDOUT_CONC:-3}" --retrieval-config bm25 --seed 300 --max-steps 200 --action-timeout 1800 \
+        --user-llm anthropic/claude-haiku-5-5 --user-llm-args '{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}' \
+        --tasks $(cat "$HELDOUT_TASKS") 2>&1 | grep -v -E '\| DEBUG ' > "experiments/$EXP/heldout_iter${FINAL_EVAL}.log"
+      echo "heldout exit=${PIPESTATUS[0]} $(date)"
+    fi
+  fi
+else
+  python scripts/eval_held_out_iters.py --experiment "$EXP" \
+    --test-config "$CFG" --val-config "$CFG" \
+    --splits test --iterations "$ITER" --skip-existing
+fi
+echo "end: $(date)"
+grep -E "Avg prompt throughput|generation throughput" "$LOG/vllm.log" | tail -3 || true  # not logged with DP
+echo "preemption warnings: $(grep -ci "preempt" "$LOG/vllm.log")"

@@ -1,0 +1,25 @@
+type: tool
+name: unlock_discoverable_agent_tool
+description: 'Unlock an agent discoverable tool that was found in the knowledge base.
+
+
+  Use this when the knowledge base indicates that you have access to a specialized
+
+  internal tool. The knowledge base will tell you the tool name to unlock.
+
+
+  After unlocking, you can use the tool by calling `call_discoverable_agent_tool` with
+
+  the tool name and required arguments.'
+input_schema:
+  properties:
+    agent_tool_name:
+      description: 'The name of the agent discoverable tool to unlock
+
+        (e.g., "calculate_apr_adjustment_7842")'
+      title: Agent Tool Name
+      type: string
+  required:
+  - agent_tool_name
+  title: parameters
+  type: object
