@@ -704,22 +704,31 @@ $$
 
 ## 附录 B：数据和代码在哪里
 
-- 环境因果模型（沙盒约束、环境条目）：`experiments/t3-taskcards-1215/run/order_deps.json`、`run/mem_code.json`
-- 失败分类：`experiments/t3-causal-1214/`
-- 回放实验：`experiments/t3-replay-1215/`
-- memory 生成、盲检与检索：`experiments/t3-taskcards-1215/`
-- 完整对话实验：`experiments/t3-memreplay-1215/`
-- 搜索死循环拦截器（未运行）：`experiments/t3-loopbreak-1215/`
-- 训练 / 诊断 / 测试划分：`experiments/tau3-split/split.json`
+代码在 GitHub：[Rage819/Harness-Evolve](https://github.com/Rage819/Harness-Evolve)（2026-12-16 快照）。只含 τ³ banking 的基线代码和本文方法的代码，不含运行数据。
 
-仓库在 2026-12-15 清理过，只保留了 τ³ 基线代码（`agents/tau3_banking_seed`、`loops/ahe`、`loops/meta_harness`、`scripts/tau3`、τ³ 配置）和本文方法的代码。
+**本文方法**（都在 `experiments/` 下）：
 
-另外还留着两类目录：
+- 环境因果模型：`t3-taskcards-1215/sandbox.py`（沙盒约束）；让 LLM 读代码推约束的对照实验在 `t3-envmodel-1215/`
+- 失败分类：`t3-causal-1214/`
+- 回放实验：`t3-replay-1215/`；介绍 / 报价时刻的完整对话干预：`t3-present-1214/`、`t3-present075-1214/`
+- memory 生成、盲检与检索：`t3-taskcards-1215/`
+- 完整对话实验：`t3-memreplay-1215/`
+- 搜索死循环拦截器（未运行）：`t3-loopbreak-1215/`
+- 只写已检验部分的因果模型摘要：`causal-model-1215/`
+- 训练 / 诊断 / 测试划分：`tau3-split/split.json`
+- τ³ 运行框架：`causal-evolve-v9/`（`bench_t3.py` 等），上面的实验都调用它。只保留了这一版，旧的“分层因果插件”各版本没有上传。
 
-- 方法运行要用的 τ³ 运行框架：`experiments/causal-evolve-v9/bench_t3.py` 和它依赖的几个旧版本目录；
-- 几个被挂起的旧任务要用的目录。
+**基线**：
 
-其余文件都移到了 `~/data/harness-evolve/archive/repo_cleanup_1215/`，按原路径存放。清单在 `MANIFEST.json`，需要时可以原样搬回。
+- h0（初始 harness）：`agents/tau3_banking_seed/`
+- AHE：`loops/ahe/`；Meta-Harness：`loops/meta_harness/`
+- τ³ 评测入口：`scripts/tau3/run_eval.py`；配置：`configs/experiments/he-tau3-*.yaml`
+
+**注意**：
+
+- 运行输出没有上传，包括沙盒约束结果 `run/order_deps.json`、环境条目 `run/mem_code.json`、回放结果和轨迹。很多分析和回放脚本要读这些数据才能跑。
+- 不少脚本写死了集群上的绝对路径，换机器要先改。
+- 安装和常用命令见仓库的 README。
 
 ---
 
